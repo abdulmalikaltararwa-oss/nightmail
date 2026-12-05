@@ -12,6 +12,8 @@ import { submittedHeaders } from '../sending/custom-headers.js';
 import { stripBlindRecipients, submissionParties } from '../mailbox/mime.js';
 import { envelopeParts } from '../mailbox/send.js';
 import { sealedPassthrough, submittedFile, type Submitted } from './submit.js';
+import { bulkFlags } from '../sending/hosted-sending.js';
+import { cloudflareTransactionalOnlyError, hasCloudflareBulkEvidence } from '../adapters/cloudflare-email.js';
 import { SEND_LIMITS } from '../sending/limits.js';
 import { parseSubmission, sealedMime } from './submission-mime.js';
 
@@ -86,6 +88,11 @@ export async function relaySubmit(c: Ctx, p: Submitted) {
   checkBudget(c, key.used, key.max_requests);
   if (!sender || !senders || !key.owned || senders.some(a => !senderDomainAllowed(key.domains, a.split('@')[1]!)))
     throw new ApiError(403, 'SENDER_NOT_OWNED', 'Send from an address this key may use.');
+  if (rt.config.mailProvider === 'cloudflare') {
+    const rawHeaders = m.headers.map(h => ({ name: h.originalKey, value: h.value }));
+    const [rawBulk] = bulkFlags([{ kind: 'transactional', to, cc, bcc, subject: m.subject || '(no subject)', text: m.text, html: m.html, headers: rawHeaders }]);
+    if (rawBulk || hasCloudflareBulkEvidence({ to, cc, bcc, headers: rawHeaders })) throw cloudflareTransactionalOnlyError();
+  }
   const mime = sealedMime(raw) ? await sealedPassthrough(rt, key.workspace_id, raw, sender, m.sender?.address) : undefined, files = mime ? [] : parsed.files;
   if (files.length > SEND_LIMITS.attachments) throw new ApiError(422, 'VALIDATION_FAILED', `At most ${SEND_LIMITS.attachments} attachments.`, 'attachments');
   const messages = (attachments: string[]) => envelopeParts({ to, cc, bcc }).map(part => ({
