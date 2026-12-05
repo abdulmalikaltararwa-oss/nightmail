@@ -69,10 +69,10 @@ function initRuntimeDeps() {
   return Promise.all([
     import('pg'), import('drizzle-orm/node-postgres'), import('drizzle-orm/sql'),
     import('./config.js'), import('./adapters/storage.js'),
-    import('./core/jobs.js'), import('./core/errors.js'), import('./core/http.js'), import('./log.js'),
+    import('./core/jobs.js'), import('./core/errors.js'), import('./core/http.js'), import('./core/ses.js'), import('./log.js'),
     import('./adapters/browser-rendering.js'), import('./adapters/public-image.js'), import('./adapters/feedback-queue.js'), import('./screening/shadow.js'),
-  ]).then(([{ Pool }, { drizzle }, { sql }, { CONFIG_KEYS, loadConfig }, { r2Storage }, { followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY }, errors, http, logging, { browserImageRenderer }, { publicImageImporter }, { feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs }, { enqueueShadow, consumeShadow, writeComparisons, writtenComparisons }]) => ({
-    Pool, drizzle, sql, CONFIG_KEYS, loadConfig, r2Storage, followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY, core: { ...errors, ...http, ...logging }, browserImageRenderer, publicImageImporter, feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs, enqueueShadow, consumeShadow, writeComparisons, writtenComparisons,
+  ]).then(([{ Pool }, { drizzle }, { sql }, { CONFIG_KEYS, loadConfig }, { r2Storage }, { followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY }, errors, http, { emailBindingOf }, logging, { browserImageRenderer }, { publicImageImporter }, { feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs }, { enqueueShadow, consumeShadow, writeComparisons, writtenComparisons }]) => ({
+    Pool, drizzle, sql, CONFIG_KEYS, loadConfig, r2Storage, followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY, emailBindingOf, core: { ...errors, ...http, ...logging }, browserImageRenderer, publicImageImporter, feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs, enqueueShadow, consumeShadow, writeComparisons, writtenComparisons,
   }));
 }
 async function toModuleLoadError(error: unknown): Promise<never> {
@@ -180,7 +180,7 @@ const poolSize = (concurrency: number) => Math.min(6, concurrency + 2);
 /** `shadowWaitUntil`: the invocation's waitUntil, for the sends to the second classifier's queue alone, from a handler that
  *  gives no `ctx` here (queue, scheduled: their database connection is closed before they return, as before). */
 async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, max = 1, ctx?: ExecutionContext, shadowWaitUntil?: (sent: Promise<unknown>) => void): Promise<T> {
-  const { Pool, drizzle, sql, CONFIG_KEYS, loadConfig, r2Storage, jobConcurrency, WAKE_SCHEDULE_KEY, core, browserImageRenderer, publicImageImporter, feedbackSink, workWake, enqueueShadow } = await loadRuntimeDeps();
+  const { Pool, drizzle, sql, CONFIG_KEYS, loadConfig, r2Storage, jobConcurrency, WAKE_SCHEDULE_KEY, emailBindingOf, core, browserImageRenderer, publicImageImporter, feedbackSink, workWake, enqueueShadow } = await loadRuntimeDeps();
   // Optional Worker variable, default two active jobs; six matches the platform's
   // simultaneous outbound-connection ceiling while the shared SES gate limits rate.
   const concurrency = jobConcurrency('JOB_CONCURRENCY' in env ? env.JOB_CONCURRENCY : undefined, 6);
@@ -214,7 +214,7 @@ async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, 
   const rooms = env.CAMPAIGN_ROOMS;
   try {
     const notify = workWake(env.WAKE_QUEUE, concurrency);
-    return await work({ db, storage: r2Storage(env.ATTACHMENTS), config, shadow: shadowQueue && (items => { const sent = enqueueShadow(shadowQueue, items); if (keepShadow) keepShadow(sent); else handovers.push(sent); }), mailR2: env.MAIL && { bucket:env.MAIL,name:setting(env,'MAIL_BUCKET')!,write:setting(env,'MAIL_STORE')==='r2' }, jwksCacheScope: env.HYPERDRIVE,
+    return await work({ db, storage: r2Storage(env.ATTACHMENTS), config, cloudflareEmail: emailBindingOf(env), shadow: shadowQueue && (items => { const sent = enqueueShadow(shadowQueue, items); if (keepShadow) keepShadow(sent); else handovers.push(sent); }), mailR2: env.MAIL && { bucket:env.MAIL,name:setting(env,'MAIL_BUCKET')!,write:setting(env,'MAIL_STORE')==='r2' }, jwksCacheScope: env.HYPERDRIVE,
       allowSnsCertMiss: async peer => (await env.SNS_CERT_MISSES.limit({key: `bane:sns-miss:${await core.digest(peer)}`})).success,
       allowMalformedSns: async peer => (await env.ADMISSION.limit({key:`bane:sns-malformed:${await core.digest(peer)}`})).success,
       // Weighted so a peer's 20 failed SNS verifications a minute spend the limiter's 6,000 (ses/sns-ingress.ts SnsFailureBudget).
@@ -666,5 +666,25 @@ export default {
       // Last, as it can take minutes: retention of the sent-side tables (elected every 15 minutes).
       try { await (await core.wrapModuleLoad(() => import('./core/maintenance.js'))).retentionTick(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'RETENTION_TICK_FAILED' }); }
     }, poolSize(concurrency), undefined, waitUntilOf(ctx)); // The minute cron drains jobs too: as in queue(), nothing waits for the second classifier's queue.
+  },
+  async email(message, env, ctx) {
+    const { core } = await loadRuntimeDeps();
+    stampLogs(env, core);
+    const { ingestCloudflareEmail, MAX_CLOUDFLARE_INBOUND_BYTES } = await core.wrapModuleLoad(() => import('./mailbox/ingest/cloudflare.js'));
+    if (message.rawSize > MAX_CLOUDFLARE_INBOUND_BYTES) {
+      message.setReject('Message exceeds maximum size of 40 MiB.');
+      return;
+    }
+    // ForwardableEmailMessage.raw is a single-use ReadableStream; buffer once before parsing and object storage.
+    const raw = new Uint8Array(await new Response(message.raw).arrayBuffer());
+    const outcome = await withRuntime(env, runtime => ingestCloudflareEmail(runtime, {
+      envelopeFrom: message.from,
+      envelopeTo: [message.to],
+      raw,
+    }), 1, ctx);
+    if (outcome.status === 'rejected') {
+      message.setReject(outcome.rejectReason ?? 'Message rejected.');
+    }
+    if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(flushDueCounters(env, ctx));
   },
 } satisfies ExportedHandler<Env>;
